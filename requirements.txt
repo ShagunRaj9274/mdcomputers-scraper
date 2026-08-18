@@ -1,0 +1,9 @@
+requests>=2.31
+beautifulsoup4>=4.12
+
+# Optional — only needed for the --browser fallback when results are
+# rendered client-side. Install with:  pip install playwright && playwright install chromium
+# playwright>=1.44
+
+# Optional — for running the test suite:  pip install pytest
+# pytest>=8.0
