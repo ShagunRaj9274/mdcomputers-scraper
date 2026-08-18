@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """
-MDComputers product scraper.
+MDComputers Product Scraper
 
-Scrapes product details from https://mdcomputers.in for a given search term,
-walking every page of results, and writes the output to CSV and/or JSON.
+Scrapes product details from:
+https://mdcomputers.in/
 
-Example
--------
+Example:
     python mdcomputers_scraper.py "external harddrive"
-    python mdcomputers_scraper.py "nvme ssd" --max-items 50 --out-dir data
-    python mdcomputers_scraper.py "rtx 4070" --browser always   # JS fallback
 
-The static (requests + BeautifulSoup) path is tried first because it is fast
-and dependency-light.  If the store ever moves the result grid behind
-JavaScript, pass --browser auto (the default) and the scraper transparently
-retries the page with a headless Chromium via Playwright.
+    python mdcomputers_scraper.py "external harddrive" --max-pages 1
 
-Author: generated for Shagun Raj
-License: MIT
+    python mdcomputers_scraper.py "external harddrive" --max-items 20
+
+    python mdcomputers_scraper.py "external harddrive" --save-html debug/ -v
+
+    python mdcomputers_scraper.py "rtx 4070" --browser always
+
+Outputs:
+    CSV
+    JSON
 """
 
 from __future__ import annotations
@@ -31,348 +32,973 @@ import random
 import re
 import sys
 import time
+
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
-from typing import Any, Iterable, Iterator
-from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
+from typing import Any
+
+from urllib.parse import (
+    parse_qsl,
+    quote_plus,
+    urlencode,
+    urljoin,
+    urlparse,
+)
 
 import requests
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
 
-try:  # urllib3 v1 and v2 keep Retry in different places
+try:
     from urllib3.util.retry import Retry
-except ImportError:  # pragma: no cover
-    from requests.packages.urllib3.util.retry import Retry  # type: ignore
+except ImportError:
+    from requests.packages.urllib3.util.retry import Retry
 
-__version__ = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+__version__ = "2.0.0"
 
 BASE_URL = "https://mdcomputers.in/"
 SEARCH_ROUTE = "product/search"
 
 DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
 )
 
 DEFAULT_HEADERS = {
     "User-Agent": DEFAULT_USER_AGENT,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
-    "image/webp,*/*;q=0.8",
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;"
+        "q=0.9,image/avif,image/webp,*/*;q=0.8"
+    ),
     "Accept-Language": "en-IN,en;q=0.9",
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
-    "Upgrade-Insecure-Requests": "1",
 }
+
 
 log = logging.getLogger("mdcomputers")
 
 
-# --------------------------------------------------------------------------- #
-# Data model
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Product model
+# ---------------------------------------------------------------------------
+
 @dataclass
 class Product:
-    """A single product card from the search results grid."""
 
     name: str = ""
+
     url: str = ""
-    price: float | None = None          # current / selling price in INR
-    price_text: str = ""                # price exactly as printed on the page
-    old_price: float | None = None      # struck-through MRP, if any
+
+    price: float | None = None
+
+    price_text: str = ""
+
+    old_price: float | None = None
+
     old_price_text: str = ""
+
     discount_percent: float | None = None
+
     currency: str = "INR"
-    availability: str = ""              # "In Stock" / "Out Of Stock" / "Pre-Order" / ""
-    rating: float | None = None         # 0-5 stars, when the theme renders them
+
+    availability: str = ""
+
+    rating: float | None = None
+
     reviews: int | None = None
+
     brand: str = ""
+
     model: str = ""
+
     image: str = ""
+
     slug: str = ""
+
     search_term: str = ""
+
     page: int | None = None
+
     scraped_at: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
+        default_factory=lambda:
+        datetime.now(timezone.utc).isoformat(timespec="seconds")
     )
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-CSV_COLUMNS = [f.name for f in fields(Product)]
+CSV_COLUMNS = [
+    f.name
+    for f in fields(Product)
+]
 
 
-# --------------------------------------------------------------------------- #
-# Small helpers
-# --------------------------------------------------------------------------- #
-_PRICE_RE = re.compile(r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d{1,2})?)", re.I)
-_BARE_NUMBER_RE = re.compile(r"([\d,]+(?:\.\d{1,2})?)")
-_PERCENT_RE = re.compile(r"-?\s*(\d{1,3}(?:\.\d+)?)\s*%")
-_SHOWING_RE = re.compile(
-    r"Showing\s+(\d[\d,]*)\s+to\s+(\d[\d,]*)\s+of\s+(\d[\d,]*)\s*\((\d+)\s*Pages?\)",
-    re.I,
+# ---------------------------------------------------------------------------
+# Regex helpers
+# ---------------------------------------------------------------------------
+
+RUPEE_RE = re.compile(
+    r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d{1,2})?)",
+    re.I
+)
+
+NUMBER_RE = re.compile(
+    r"([\d,]+(?:\.\d{1,2})?)"
+)
+
+PERCENT_RE = re.compile(
+    r"-?\s*(\d{1,3}(?:\.\d+)?)\s*%"
+)
+
+SHOWING_RE = re.compile(
+    r"Showing\s+"
+    r"(\d[\d,]*)\s+to\s+"
+    r"(\d[\d,]*)\s+of\s+"
+    r"(\d[\d,]*)"
+    r"\s*\((\d+)\s*Pages?\)",
+    re.I
 )
 
 
+# ---------------------------------------------------------------------------
+# Text helpers
+# ---------------------------------------------------------------------------
+
 def clean_text(value: Any) -> str:
-    """Collapse whitespace (including non-breaking spaces) into single spaces."""
+
     if value is None:
         return ""
-    text = value if isinstance(value, str) else value.get_text(" ", strip=True)
-    return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+
+    if isinstance(value, str):
+        text = value
+    else:
+        text = value.get_text(" ", strip=True)
+
+    text = text.replace("\xa0", " ")
+
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def parse_price(text: str) -> float | None:
-    """Pull the first rupee amount out of a blob of text."""
+
     if not text:
         return None
-    match = _PRICE_RE.search(text) or _BARE_NUMBER_RE.search(text)
+
+    match = RUPEE_RE.search(text)
+
     if not match:
         return None
+
     try:
-        return float(match.group(1).replace(",", ""))
+        return float(
+            match.group(1).replace(",", "")
+        )
     except ValueError:
         return None
 
 
 def parse_percent(text: str) -> float | None:
+
     if not text:
         return None
-    match = _PERCENT_RE.search(text)
-    return float(match.group(1)) if match else None
+
+    match = PERCENT_RE.search(text)
+
+    if not match:
+        return None
+
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
 
 
-def first_match(node, selectors: Iterable[str]):
-    """Return the first element matching any selector in *selectors*."""
-    for selector in selectors:
-        found = node.select_one(selector)
-        if found is not None:
-            return found
-    return None
+def absolutize(
+    href: str | None,
+    base: str = BASE_URL
+) -> str:
 
+    if not href:
+        return ""
 
-def search_url(term: str, page: int = 1, limit: int | None = None, **extra: Any) -> str:
-    """Build an MDComputers search URL (OpenCart `product/search` route)."""
-    params: dict[str, Any] = {"route": SEARCH_ROUTE, "search": term}
-    if limit:
-        params["limit"] = limit
-    if page and page > 1:
-        params["page"] = page
-    params.update({k: v for k, v in extra.items() if v not in (None, "")})
-    # safe="/" keeps `route=product/search` readable instead of `product%2Fsearch`
-    return f"{BASE_URL}?{urlencode(params, safe='/', quote_via=quote_plus)}"
-
-
-def absolutize(href: str | None, base: str = BASE_URL) -> str:
-    return urljoin(base, href.strip()) if href else ""
+    return urljoin(
+        base,
+        href.strip()
+    )
 
 
 def slug_from_url(url: str) -> str:
+
     if not url:
         return ""
+
     path = urlparse(url).path.rstrip("/")
-    return path.rsplit("/", 1)[-1] if path else ""
+
+    if not path:
+        return ""
+
+    return path.rsplit("/", 1)[-1]
 
 
 def strip_image_resize(url: str) -> str:
-    """OpenCart serves `image/cache/foo-228x228.jpg`; recover the full-size path."""
+
     if not url:
         return ""
-    cleaned = re.sub(r"-\d{2,4}x\d{2,4}(?=\.[a-z]{3,4}(?:$|\?))", "", url)
-    return cleaned.replace("/image/cache/", "/image/")
+
+    url = re.sub(
+        r"-\d{2,4}x\d{2,4}(?=\.[a-zA-Z]{3,5}(?:$|\?))",
+        "",
+        url
+    )
+
+    return url.replace(
+        "/image/cache/",
+        "/image/"
+    )
 
 
-# --------------------------------------------------------------------------- #
-# HTML parsing
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Search URL
+# ---------------------------------------------------------------------------
+
+def search_url(
+    term: str,
+    page: int = 1,
+    limit: int = 100
+) -> str:
+
+    params = {
+        "route": SEARCH_ROUTE,
+        "search": term,
+        "limit": limit,
+    }
+
+    if page > 1:
+        params["page"] = page
+
+    return (
+        f"{BASE_URL}?"
+        f"{urlencode(params, safe='/', quote_via=quote_plus)}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# IMPORTANT:
+# MDComputers current HTML structure
+# ---------------------------------------------------------------------------
+
 CARD_SELECTORS = [
+
+    # Current MDComputers structure
+    "div.product-grid-item",
+
+    "div.product-grid-item.product-hover-icons",
+
+    # Generic fallbacks
     "div.product-layout",
-    "div.product-grid div.product-thumb",
-    "div.product-list div.product-thumb",
+
     "div.product-thumb",
+
     "div.product-item",
+
     "li.product-layout",
+
     "[class*='product-layout']",
 ]
 
+
+# Current product title structure:
+#
+# <h3 class="product-entities-title">
+#     <a href="...">
+#         EK-Loop Connect External USB Cable
+#     </a>
+# </h3>
+
 NAME_SELECTORS = [
-    "div.caption h4 a",
-    "div.caption h4",
-    "div.caption .name a",
+
+    "h3.product-entities-title a",
+
+    "h3.product-entities-title",
+
+    "h3 a",
+
+    ".product-entities-title a",
+
+    ".product-entities-title",
+
+    ".caption h4 a",
+
+    ".caption h4",
+
+    ".caption .name a",
+
     ".name a",
-    "h4 a",
-    "h4",
+
     ".product-name a",
+
     ".product-title a",
-    "a.product-name",
+
+    "h4 a",
+
+    "h4",
 ]
 
-PRICE_BLOCK_SELECTORS = ["div.price", "p.price", ".price", ".product-price"]
+
+# Current MDComputers price structure:
+#
+# <div class="price">
+#     <ins>
+#         <span class="amount">₹...</span>
+#     </ins>
+#     <del>
+#         <span class="amount">₹...</span>
+#     </del>
+# </div>
+
+PRICE_BLOCK_SELECTORS = [
+
+    "div.price",
+
+    ".price",
+
+    ".product-price",
+
+    "p.price",
+]
+
+
 NEW_PRICE_SELECTORS = [
+
+    ".price ins .amount",
+
+    ".price ins",
+
+    "ins .amount",
+
+    "ins",
+
     ".price-new",
-    ".price .price-new",
-    "span.price-new",
+
     ".special-price",
+
     ".price-normal",
 ]
-OLD_PRICE_SELECTORS = [".price-old", "span.price-old", ".old-price", "del", "s"]
-DISCOUNT_SELECTORS = [
-    ".saving",
-    ".sale",
-    ".discount",
-    "[class*='saving']",
-    "[class*='discount']",
-    "[class*='percent']",
-    ".product-label",
-    ".label-sale",
+
+
+OLD_PRICE_SELECTORS = [
+
+    ".price del .amount",
+
+    ".price del",
+
+    "del .amount",
+
+    "del",
+
+    ".price-old",
+
+    ".old-price",
+
+    "s",
 ]
-IMAGE_SELECTORS = [".image img", "img.img-responsive", "img"]
+
+
+IMAGE_SELECTORS = [
+
+    ".product-element-top img",
+
+    ".product-image-link img",
+
+    ".product-wrapper img",
+
+    ".image img",
+
+    "img",
+]
+
+
 STOCK_SELECTORS = [
+
     ".stock",
+
     ".stock-status",
+
     ".availability",
+
     "[class*='stock']",
+
     "[class*='availability']",
 ]
 
-_STOCK_WORDS_RE = re.compile(
-    r"(out\s*of\s*stock|in\s*stock|pre[-\s]?order|available|sold\s*out|"
-    r"back\s*order|2-3\s*days|coming\s*soon)",
-    re.I,
-)
 
+# ---------------------------------------------------------------------------
+# Product name extraction
+# ---------------------------------------------------------------------------
 
-def _extract_name(card) -> tuple[str, str]:
-    """Return (name, url) for a product card, with several fallbacks."""
-    node = first_match(card, NAME_SELECTORS)
-    name = clean_text(node) if node is not None else ""
+def extract_name(card) -> tuple[str, str]:
+
+    name = ""
     url = ""
-    if node is not None:
-        url = node.get("href", "") if node.name == "a" else ""
-        if not url:
-            inner = node.find("a", href=True)
-            if inner:
-                url = inner["href"]
 
-    if not url or not name:
-        # Fall back to any anchor that looks like a product link.
-        for anchor in card.find_all("a", href=True):
-            href = anchor["href"]
-            if "/product/" in href or "product_id=" in href:
-                url = url or href
-                candidate = clean_text(anchor) or clean_text(anchor.get("title", ""))
-                if not name and candidate:
-                    name = candidate
-                if name and url:
-                    break
+    # Try known selectors first
+    for selector in NAME_SELECTORS:
 
+        node = card.select_one(selector)
+
+        if node is None:
+            continue
+
+        candidate_name = clean_text(node)
+
+        if candidate_name:
+
+            name = candidate_name
+
+            if node.name == "a":
+
+                url = node.get("href", "")
+
+            else:
+
+                link = node.find(
+                    "a",
+                    href=True
+                )
+
+                if link:
+                    url = link["href"]
+
+            break
+
+    # Fallback: product URL
+    if not url:
+
+        for anchor in card.find_all(
+            "a",
+            href=True
+        ):
+
+            href = anchor.get("href", "")
+
+            if "/product/" in href:
+
+                url = href
+
+                if not name:
+
+                    name = (
+                        clean_text(anchor)
+                        or clean_text(
+                            anchor.get("title", "")
+                        )
+                    )
+
+                break
+
+    # Fallback: image alt
     if not name:
-        img = card.find("img", alt=True)
-        if img:
-            name = clean_text(img["alt"])
 
-    return name, absolutize(url)
+        image = card.find(
+            "img",
+            alt=True
+        )
 
+        if image:
 
-def _extract_prices(card) -> tuple[float | None, str, float | None, str]:
-    block = first_match(card, PRICE_BLOCK_SELECTORS) or card
+            name = clean_text(
+                image.get("alt", "")
+            )
 
-    new_node = first_match(block, NEW_PRICE_SELECTORS)
-    old_node = first_match(block, OLD_PRICE_SELECTORS)
-
-    new_text = clean_text(new_node) if new_node is not None else ""
-    old_text = clean_text(old_node) if old_node is not None else ""
-
-    if not new_text:
-        # No explicit `.price-new`: take rupee amounts in document order and
-        # treat the smallest as the selling price when two are present.
-        amounts = _PRICE_RE.findall(clean_text(block))
-        values = [float(a.replace(",", "")) for a in amounts]
-        if len(values) >= 2 and not old_text:
-            selling, mrp = min(values[:2]), max(values[:2])
-            return selling, f"₹{selling:,.0f}", mrp, f"₹{mrp:,.0f}"
-        if values:
-            return values[0], f"₹{values[0]:,.0f}", None, ""
-        return None, "", None, ""
-
-    return parse_price(new_text), new_text, parse_price(old_text), old_text
+    return (
+        name,
+        absolutize(url)
+    )
 
 
-def _extract_discount(card, price: float | None, old_price: float | None) -> float | None:
-    for node in card.select(", ".join(DISCOUNT_SELECTORS)):
-        pct = parse_percent(clean_text(node))
-        if pct:
-            return round(pct, 2)
-    # Some themes only print the badge as loose text such as "-41%".
-    pct = parse_percent(clean_text(card))
-    if pct:
-        return round(pct, 2)
-    if price and old_price and old_price > price:
-        return round((old_price - price) / old_price * 100, 2)
+# ---------------------------------------------------------------------------
+# Price extraction
+# ---------------------------------------------------------------------------
+
+def extract_prices(
+    card
+) -> tuple[
+    float | None,
+    str,
+    float | None,
+    str
+]:
+
+    price_block = None
+
+    for selector in PRICE_BLOCK_SELECTORS:
+
+        node = card.select_one(selector)
+
+        if node is not None:
+
+            price_block = node
+
+            break
+
+    if price_block is None:
+
+        price_block = card
+
+    # Current price
+    new_node = None
+
+    for selector in NEW_PRICE_SELECTORS:
+
+        node = price_block.select_one(
+            selector
+        )
+
+        if node is not None:
+
+            new_node = node
+
+            break
+
+    # Old price / MRP
+    old_node = None
+
+    for selector in OLD_PRICE_SELECTORS:
+
+        node = price_block.select_one(
+            selector
+        )
+
+        if node is not None:
+
+            old_node = node
+
+            break
+
+    new_text = (
+        clean_text(new_node)
+        if new_node is not None
+        else ""
+    )
+
+    old_text = (
+        clean_text(old_node)
+        if old_node is not None
+        else ""
+    )
+
+    price = parse_price(new_text)
+
+    old_price = parse_price(old_text)
+
+    # If selectors fail, inspect every rupee amount
+    if price is None:
+
+        all_text = clean_text(
+            price_block
+        )
+
+        amounts = RUPEE_RE.findall(
+            all_text
+        )
+
+        values = []
+
+        for amount in amounts:
+
+            try:
+
+                values.append(
+                    float(
+                        amount.replace(
+                            ",",
+                            ""
+                        )
+                    )
+                )
+
+            except ValueError:
+                pass
+
+        if len(values) >= 2:
+
+            # Normally:
+            # selling price < MRP
+
+            price = min(
+                values
+            )
+
+            old_price = max(
+                values
+            )
+
+            new_text = (
+                f"₹{price:,.0f}"
+            )
+
+            old_text = (
+                f"₹{old_price:,.0f}"
+            )
+
+        elif len(values) == 1:
+
+            price = values[0]
+
+            new_text = (
+                f"₹{price:,.0f}"
+            )
+
+    return (
+        price,
+        new_text,
+        old_price,
+        old_text
+    )
+
+
+# ---------------------------------------------------------------------------
+# Discount
+# ---------------------------------------------------------------------------
+
+def extract_discount(
+    card,
+    price: float | None,
+    old_price: float | None
+) -> float | None:
+
+    # Look for visible discount badge
+    for node in card.select(
+        ".product-label, "
+        ".onsale, "
+        ".discount, "
+        ".saving, "
+        "[class*='discount'], "
+        "[class*='percent']"
+    ):
+
+        percentage = parse_percent(
+            clean_text(node)
+        )
+
+        if percentage is not None:
+
+            return round(
+                percentage,
+                2
+            )
+
+    # Fallback: inspect entire card
+    percentage = parse_percent(
+        clean_text(card)
+    )
+
+    if percentage is not None:
+
+        return round(
+            percentage,
+            2
+        )
+
+    # Calculate ourselves
+    if (
+        price is not None
+        and old_price is not None
+        and old_price > price
+    ):
+
+        return round(
+            (
+                (old_price - price)
+                / old_price
+            ) * 100,
+            2
+        )
+
     return None
 
 
-def _extract_rating(card) -> tuple[float | None, int | None]:
-    stars = card.select(".rating .fa-star, .rating span.fa-star, .fa-star")
-    empty = card.select(".fa-star-o, .fa-star.empty")
-    rating: float | None = None
-    if stars:
-        filled = len([s for s in stars if "fa-star-o" not in " ".join(s.get("class", []))])
-        if filled or empty:
-            rating = float(min(filled, 5))
+# ---------------------------------------------------------------------------
+# Image extraction
+# ---------------------------------------------------------------------------
 
-    node = first_match(card, ["[class*='rating'] [class*='count']", ".rating-count", ".reviews"])
-    reviews = None
-    if node is not None:
-        m = re.search(r"(\d+)", clean_text(node))
-        if m:
-            reviews = int(m.group(1))
-    return rating, reviews
+def extract_image(card) -> str:
 
+    node = None
 
-def _extract_availability(card) -> str:
-    node = first_match(card, STOCK_SELECTORS)
-    if node is not None:
-        text = clean_text(node)
-        if text:
-            return text
-    match = _STOCK_WORDS_RE.search(clean_text(card))
-    return match.group(0).strip() if match else ""
+    for selector in IMAGE_SELECTORS:
 
+        candidate = card.select_one(
+            selector
+        )
 
-def _extract_brand_model(card) -> tuple[str, str]:
-    text = clean_text(card)
-    brand = model = ""
-    b = re.search(r"Brand\s*:\s*([^|\n]{1,60}?)(?:\s{2,}|Model\s*:|$)", text, re.I)
-    m = re.search(r"(?:Model|Part\s*No\.?|SKU)\s*:\s*([^\s|]{2,40})", text, re.I)
-    if b:
-        brand = b.group(1).strip()
-    if m:
-        model = m.group(1).strip()
-    return brand, model
+        if candidate is not None:
 
+            node = candidate
 
-def _extract_image(card) -> str:
-    node = first_match(card, IMAGE_SELECTORS)
+            break
+
     if node is None:
         return ""
-    for attr in ("data-src", "data-original", "data-lazy", "src"):
-        value = node.get(attr)
-        if value and not value.startswith("data:"):
-            return strip_image_resize(absolutize(value))
+
+    for attribute in (
+        "data-src",
+        "data-original",
+        "data-lazy",
+        "src",
+    ):
+
+        value = node.get(
+            attribute
+        )
+
+        if (
+            value
+            and not value.startswith("data:")
+        ):
+
+            return strip_image_resize(
+                absolutize(value)
+            )
+
     return ""
 
 
-def parse_product_card(card, search_term: str = "", page: int | None = None) -> Product | None:
-    """Turn one product card element into a :class:`Product` (or None if empty)."""
-    name, url = _extract_name(card)
+# ---------------------------------------------------------------------------
+# Availability
+# ---------------------------------------------------------------------------
+
+def extract_availability(card) -> str:
+
+    for selector in STOCK_SELECTORS:
+
+        node = card.select_one(
+            selector
+        )
+
+        if node is not None:
+
+            text = clean_text(node)
+
+            if text:
+
+                return text
+
+    text = clean_text(card)
+
+    patterns = [
+        r"Out\s*Of\s*Stock",
+        r"In\s*Stock",
+        r"Pre[-\s]?Order",
+        r"Sold\s*Out",
+        r"Coming\s*Soon",
+    ]
+
+    for pattern in patterns:
+
+        match = re.search(
+            pattern,
+            text,
+            re.I
+        )
+
+        if match:
+
+            return match.group(0)
+
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Rating
+# ---------------------------------------------------------------------------
+
+def extract_rating(
+    card
+) -> tuple[
+    float | None,
+    int | None
+]:
+
+    rating = None
+
+    # Try data-rating attributes
+    for node in card.select(
+        "[data-rating]"
+    ):
+
+        value = node.get(
+            "data-rating"
+        )
+
+        try:
+
+            rating = float(value)
+
+            break
+
+        except (
+            TypeError,
+            ValueError
+        ):
+
+            pass
+
+    # Count filled stars
+    if rating is None:
+
+        stars = card.select(
+            ".fa-star"
+        )
+
+        if stars:
+
+            rating = float(
+                min(
+                    len(stars),
+                    5
+                )
+            )
+
+    # Reviews
+    reviews = None
+
+    for selector in (
+        ".rating-count",
+        ".reviews",
+        "[class*='review']",
+    ):
+
+        node = card.select_one(
+            selector
+        )
+
+        if node is None:
+            continue
+
+        match = re.search(
+            r"(\d+)",
+            clean_text(node)
+        )
+
+        if match:
+
+            reviews = int(
+                match.group(1)
+            )
+
+            break
+
+    return (
+        rating,
+        reviews
+    )
+
+
+# ---------------------------------------------------------------------------
+# Brand/model
+# ---------------------------------------------------------------------------
+
+def extract_brand_model(
+    card
+) -> tuple[str, str]:
+
+    text = clean_text(card)
+
+    brand = ""
+    model = ""
+
+    brand_match = re.search(
+        r"Brand\s*:\s*([^|]+)",
+        text,
+        re.I
+    )
+
+    if brand_match:
+
+        brand = clean_text(
+            brand_match.group(1)
+        )
+
+    model_match = re.search(
+        r"(?:Model|Part\s*No\.?|SKU)"
+        r"\s*:\s*([^|]+)",
+        text,
+        re.I
+    )
+
+    if model_match:
+
+        model = clean_text(
+            model_match.group(1)
+        )
+
+    return (
+        brand,
+        model
+    )
+
+
+# ---------------------------------------------------------------------------
+# Parse single card
+# ---------------------------------------------------------------------------
+
+def parse_product_card(
+    card,
+    search_term: str = "",
+    page: int | None = None
+) -> Product | None:
+
+    name, url = extract_name(
+        card
+    )
+
+    # Ignore non-product cards
     if not name and not url:
         return None
 
-    price, price_text, old_price, old_price_text = _extract_prices(card)
-    rating, reviews = _extract_rating(card)
-    brand, model = _extract_brand_model(card)
+    (
+        price,
+        price_text,
+        old_price,
+        old_price_text
+    ) = extract_prices(
+        card
+    )
+
+    discount = extract_discount(
+        card,
+        price,
+        old_price
+    )
+
+    availability = extract_availability(
+        card
+    )
+
+    rating, reviews = extract_rating(
+        card
+    )
+
+    brand, model = extract_brand_model(
+        card
+    )
+
+    image = extract_image(
+        card
+    )
+
+    slug = slug_from_url(
+        url
+    )
 
     return Product(
         name=name,
@@ -381,103 +1007,285 @@ def parse_product_card(card, search_term: str = "", page: int | None = None) -> 
         price_text=price_text,
         old_price=old_price,
         old_price_text=old_price_text,
-        discount_percent=_extract_discount(card, price, old_price),
-        availability=_extract_availability(card),
+        discount_percent=discount,
+        currency="INR",
+        availability=availability,
         rating=rating,
         reviews=reviews,
         brand=brand,
         model=model,
-        image=_extract_image(card),
-        slug=slug_from_url(url),
+        image=image,
+        slug=slug,
         search_term=search_term,
         page=page,
     )
 
 
-def find_product_cards(soup: BeautifulSoup) -> list:
-    """Locate product cards, trying known selectors then a generic fallback."""
+# ---------------------------------------------------------------------------
+# Find product cards
+# ---------------------------------------------------------------------------
+
+def find_product_cards(
+    soup: BeautifulSoup
+) -> list:
+
     for selector in CARD_SELECTORS:
-        cards = soup.select(selector)
+
+        cards = soup.select(
+            selector
+        )
+
         if len(cards) >= 2:
-            log.debug("matched %d cards with selector %r", len(cards), selector)
+
+            log.debug(
+                "Matched %d cards using selector: %s",
+                len(cards),
+                selector
+            )
+
             return cards
 
-    # Generic fallback: group product anchors by their nearest sensible ancestor.
-    seen: dict[int, Any] = {}
-    for anchor in soup.select("a[href*='/product/'], a[href*='product_id=']"):
+    # Generic fallback
+    seen = {}
+
+    for anchor in soup.select(
+        "a[href*='/product/']"
+    ):
+
         parent = anchor
-        for _ in range(4):
+
+        for _ in range(6):
+
             parent = parent.parent
+
             if parent is None:
                 break
-            classes = " ".join(parent.get("class", []))
-            if parent.name in {"div", "li", "article"} and (
-                "product" in classes or "item" in classes or "col-" in classes
+
+            if parent.name not in {
+                "div",
+                "li",
+                "article"
+            }:
+                continue
+
+            classes = " ".join(
+                parent.get(
+                    "class",
+                    []
+                )
+            )
+
+            if (
+                "product" in classes
+                or "item" in classes
+                or "col-" in classes
             ):
-                seen.setdefault(id(parent), parent)
+
+                seen[id(parent)] = parent
+
                 break
-    log.debug("generic fallback matched %d cards", len(seen))
-    return list(seen.values())
+
+    log.debug(
+        "Generic fallback matched %d cards",
+        len(seen)
+    )
+
+    return list(
+        seen.values()
+    )
 
 
-def parse_result_count(soup: BeautifulSoup) -> tuple[int | None, int | None]:
-    """Read OpenCart's 'Showing 1 to 20 of 40 (2 Pages)' footer."""
-    match = _SHOWING_RE.search(soup.get_text(" ", strip=True))
+# ---------------------------------------------------------------------------
+# Pagination
+# ---------------------------------------------------------------------------
+
+def parse_result_count(
+    soup: BeautifulSoup
+) -> tuple[
+    int | None,
+    int | None
+]:
+
+    text = soup.get_text(
+        " ",
+        strip=True
+    )
+
+    match = SHOWING_RE.search(
+        text
+    )
+
     if not match:
-        return None, None
-    total = int(match.group(3).replace(",", ""))
-    pages = int(match.group(4))
-    return total, pages
+
+        return (
+            None,
+            None
+        )
+
+    total = int(
+        match.group(3).replace(
+            ",",
+            ""
+        )
+    )
+
+    pages = int(
+        match.group(4)
+    )
+
+    return (
+        total,
+        pages
+    )
 
 
-def find_next_page(soup: BeautifulSoup, current_page: int) -> int | None:
-    """Return the next page number advertised by the pagination widget."""
-    numbers: set[int] = set()
-    for anchor in soup.select("ul.pagination a[href], .pagination a[href], a[href*='page=']"):
-        query = dict(parse_qsl(urlparse(anchor["href"]).query))
-        value = query.get("page")
+def find_next_page(
+    soup: BeautifulSoup,
+    current_page: int
+) -> int | None:
+
+    numbers = set()
+
+    for anchor in soup.select(
+        "a[href*='page=']"
+    ):
+
+        href = anchor.get(
+            "href",
+            ""
+        )
+
+        query = dict(
+            parse_qsl(
+                urlparse(
+                    href
+                ).query
+            )
+        )
+
+        value = query.get(
+            "page"
+        )
+
         if value and value.isdigit():
-            numbers.add(int(value))
-    later = sorted(n for n in numbers if n > current_page)
-    return later[0] if later else None
 
+            number = int(
+                value
+            )
+
+            if number > current_page:
+
+                numbers.add(
+                    number
+                )
+
+    later = sorted(
+        numbers
+    )
+
+    if later:
+
+        return later[0]
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Parse search page
+# ---------------------------------------------------------------------------
 
 def parse_search_page(
-    html: str, search_term: str = "", page: int | None = None
-) -> tuple[list[Product], int | None, int | None]:
-    """Parse a search results page -> (products, total_results, total_pages)."""
-    soup = BeautifulSoup(html, "html.parser")
-    products: list[Product] = []
-    for card in find_product_cards(soup):
-        product = parse_product_card(card, search_term=search_term, page=page)
-        if product and (product.name or product.url):
-            products.append(product)
-    total, pages = parse_result_count(soup)
-    return products, total, pages
+    html: str,
+    search_term: str = "",
+    page: int | None = None
+) -> tuple[
+    list[Product],
+    int | None,
+    int | None
+]:
+
+    soup = BeautifulSoup(
+        html,
+        "html.parser"
+    )
+
+    cards = find_product_cards(
+        soup
+    )
+
+    products = []
+
+    log.debug(
+        "Found %d possible product cards",
+        len(cards)
+    )
+
+    for card in cards:
+
+        product = parse_product_card(
+            card,
+            search_term=search_term,
+            page=page
+        )
+
+        if product:
+
+            products.append(
+                product
+            )
+
+    total, pages = parse_result_count(
+        soup
+    )
+
+    return (
+        products,
+        total,
+        pages
+    )
 
 
-# --------------------------------------------------------------------------- #
-# Fetching
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# HTTP Fetcher
+# ---------------------------------------------------------------------------
+
 class Fetcher:
-    """HTTP client with retries, plus an optional headless-browser fallback."""
 
     def __init__(
         self,
-        *,
         timeout: int = 30,
         retries: int = 3,
         user_agent: str = DEFAULT_USER_AGENT,
         browser: str = "auto",
         proxy: str | None = None,
-    ) -> None:
+    ):
+
         self.timeout = timeout
+
         self.browser_mode = browser
+
         self.session = requests.Session()
-        headers = dict(DEFAULT_HEADERS, **{"User-Agent": user_agent})
-        self.session.headers.update(headers)
+
+        headers = dict(
+            DEFAULT_HEADERS
+        )
+
+        headers["User-Agent"] = (
+            user_agent
+        )
+
+        self.session.headers.update(
+            headers
+        )
+
         if proxy:
-            self.session.proxies.update({"http": proxy, "https": proxy})
+
+            self.session.proxies.update(
+                {
+                    "http": proxy,
+                    "https": proxy
+                }
+            )
 
         retry = Retry(
             total=retries,
@@ -485,342 +1293,1004 @@ class Fetcher:
             read=retries,
             status=retries,
             backoff_factor=1.5,
-            status_forcelist=(408, 429, 500, 502, 503, 504),
-            allowed_methods=frozenset({"GET", "HEAD"}),
+            status_forcelist=(
+                408,
+                429,
+                500,
+                502,
+                503,
+                504
+            ),
+            allowed_methods=frozenset(
+                {
+                    "GET",
+                    "HEAD"
+                }
+            ),
             raise_on_status=False,
         )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
+
+        adapter = HTTPAdapter(
+            max_retries=retry
+        )
+
+        self.session.mount(
+            "https://",
+            adapter
+        )
+
+        self.session.mount(
+            "http://",
+            adapter
+        )
+
         self._playwright = None
         self._browser = None
 
-    # -- static ---------------------------------------------------------- #
-    def get(self, url: str) -> str:
-        log.debug("GET %s", url)
-        response = self.session.get(url, timeout=self.timeout)
+    # ------------------------------------------------------------------
+
+    def get(
+        self,
+        url: str
+    ) -> str:
+
+        log.debug(
+            "GET %s",
+            url
+        )
+
+        response = self.session.get(
+            url,
+            timeout=self.timeout
+        )
+
         response.raise_for_status()
-        response.encoding = response.encoding or "utf-8"
+
+        response.encoding = (
+            response.encoding
+            or "utf-8"
+        )
+
         return response.text
 
-    # -- rendered -------------------------------------------------------- #
+    # ------------------------------------------------------------------
+
     def _ensure_browser(self):
+
         if self._browser is not None:
+
             return self._browser
+
         try:
-            from playwright.sync_api import sync_playwright
-        except ImportError as exc:  # pragma: no cover - optional dependency
+
+            from playwright.sync_api import (
+                sync_playwright
+            )
+
+        except ImportError as exc:
+
             raise RuntimeError(
-                "Playwright is not installed. Run:\n"
-                "  pip install playwright && playwright install chromium"
+                "\nPlaywright is not installed.\n"
+                "Run:\n"
+                "pip install playwright\n"
+                "playwright install chromium\n"
             ) from exc
-        self._playwright = sync_playwright().start()
-        launch_kwargs: dict[str, Any] = {"headless": True}
-        exe = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
-        if exe:
-            launch_kwargs["executable_path"] = exe
-        self._browser = self._playwright.chromium.launch(**launch_kwargs)
+
+        self._playwright = (
+            sync_playwright()
+            .start()
+        )
+
+        self._browser = (
+            self._playwright
+            .chromium
+            .launch(
+                headless=True
+            )
+        )
+
         return self._browser
 
-    def get_rendered(self, url: str) -> str:  # pragma: no cover - needs a browser
-        browser = self._ensure_browser()
-        context = browser.new_context(
-            user_agent=self.session.headers.get("User-Agent", DEFAULT_USER_AGENT),
-            locale="en-IN",
+    # ------------------------------------------------------------------
+
+    def get_rendered(
+        self,
+        url: str
+    ) -> str:
+
+        browser = (
+            self._ensure_browser()
         )
+
+        context = browser.new_context(
+            user_agent=self.session.headers.get(
+                "User-Agent",
+                DEFAULT_USER_AGENT
+            ),
+            locale="en-IN"
+        )
+
         page = context.new_page()
+
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+
+            page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=self.timeout * 1000
+            )
+
             try:
+
                 page.wait_for_selector(
-                    ", ".join(CARD_SELECTORS[:4]), timeout=min(self.timeout, 15) * 1000
+                    "div.product-grid-item",
+                    timeout=min(
+                        self.timeout,
+                        15
+                    ) * 1000
                 )
+
             except Exception:
-                page.wait_for_timeout(2500)
+
+                page.wait_for_timeout(
+                    2500
+                )
+
             return page.content()
+
         finally:
+
             context.close()
 
-    def fetch_page(self, url: str) -> tuple[str, str]:
-        """Return (html, how) where *how* is 'static' or 'browser'."""
-        if self.browser_mode == "always":
-            return self.get_rendered(url), "browser"
-        return self.get(url), "static"
+    # ------------------------------------------------------------------
 
-    def close(self) -> None:
+    def fetch_page(
+        self,
+        url: str
+    ) -> tuple[str, str]:
+
+        if self.browser_mode == "always":
+
+            return (
+                self.get_rendered(url),
+                "browser"
+            )
+
+        html = self.get(url)
+
+        return (
+            html,
+            "static"
+        )
+
+    # ------------------------------------------------------------------
+
+    def close(self):
+
         self.session.close()
-        if self._browser is not None:  # pragma: no cover
+
+        if self._browser is not None:
+
             try:
+
                 self._browser.close()
+
             finally:
+
                 if self._playwright is not None:
+
                     self._playwright.stop()
 
 
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
 # Scraper
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+
 class MDComputersScraper:
+
     def __init__(
         self,
         fetcher: Fetcher,
-        *,
         per_page: int = 100,
         delay: float = 1.0,
         jitter: float = 0.4,
         max_pages: int | None = None,
         max_items: int | None = None,
         save_html_dir: str | None = None,
-    ) -> None:
+    ):
+
         self.fetcher = fetcher
+
         self.per_page = per_page
+
         self.delay = delay
+
         self.jitter = jitter
+
         self.max_pages = max_pages
+
         self.max_items = max_items
-        self.save_html_dir = save_html_dir
-        self.total_results: int | None = None
 
-    def _sleep(self) -> None:
+        self.save_html_dir = (
+            save_html_dir
+        )
+
+        self.total_results = None
+
+    def _sleep(self):
+
         if self.delay > 0:
-            time.sleep(self.delay + random.uniform(0, self.jitter))
 
-    def _dump(self, html: str, term: str, page: int) -> None:
+            time.sleep(
+                self.delay
+                + random.uniform(
+                    0,
+                    self.jitter
+                )
+            )
+
+    def _dump(
+        self,
+        html: str,
+        term: str,
+        page: int
+    ):
+
         if not self.save_html_dir:
             return
-        os.makedirs(self.save_html_dir, exist_ok=True)
-        safe = re.sub(r"[^a-z0-9]+", "-", term.lower()).strip("-") or "search"
-        path = os.path.join(self.save_html_dir, f"{safe}-page{page}.html")
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(html)
-        log.info("saved raw HTML -> %s", path)
 
-    def scrape(self, term: str) -> Iterator[Product]:
+        os.makedirs(
+            self.save_html_dir,
+            exist_ok=True
+        )
+
+        safe = re.sub(
+            r"[^a-z0-9]+",
+            "-",
+            term.lower()
+        ).strip("-")
+
+        if not safe:
+            safe = "search"
+
+        path = os.path.join(
+            self.save_html_dir,
+            f"{safe}-page{page}.html"
+        )
+
+        with open(
+            path,
+            "w",
+            encoding="utf-8"
+        ) as handle:
+
+            handle.write(
+                html
+            )
+
+        log.info(
+            "Saved raw HTML -> %s",
+            path
+        )
+
+    def scrape(
+        self,
+        term: str
+    ):
+
         page = 1
-        seen: set[str] = set()
+
+        seen = set()
+
         emitted = 0
-        total_pages: int | None = None
+
+        total_pages = None
 
         while True:
-            url = search_url(term, page=page, limit=self.per_page)
-            log.info("Fetching page %s: %s", page, url)
-            html, how = self.fetcher.fetch_page(url)
-            products, total, pages = parse_search_page(html, search_term=term, page=page)
 
-            # If nothing parsed statically, the grid may be JS-rendered.
-            if not products and how == "static" and self.fetcher.browser_mode == "auto":
-                log.warning("No products parsed statically; retrying page %s with a browser", page)
+            url = search_url(
+                term,
+                page=page,
+                limit=self.per_page
+            )
+
+            log.info(
+                "Fetching page %s: %s",
+                page,
+                url
+            )
+
+            html, method = (
+                self.fetcher.fetch_page(
+                    url
+                )
+            )
+
+            (
+                products,
+                total,
+                pages
+            ) = parse_search_page(
+                html,
+                search_term=term,
+                page=page
+            )
+
+            # Automatic browser fallback
+            if (
+                not products
+                and method == "static"
+                and self.fetcher.browser_mode
+                == "auto"
+            ):
+
+                log.warning(
+                    "Static parsing returned no products. "
+                    "Trying browser..."
+                )
+
                 try:
-                    html = self.fetcher.get_rendered(url)
-                    how = "browser"
-                    products, total, pages = parse_search_page(
-                        html, search_term=term, page=page
-                    )
-                except RuntimeError as exc:
-                    log.error("%s", exc)
 
-            self._dump(html, term, page)
+                    html = (
+                        self.fetcher
+                        .get_rendered(
+                            url
+                        )
+                    )
+
+                    method = "browser"
+
+                    (
+                        products,
+                        total,
+                        pages
+                    ) = parse_search_page(
+                        html,
+                        search_term=term,
+                        page=page
+                    )
+
+                except RuntimeError as exc:
+
+                    log.error(
+                        "%s",
+                        exc
+                    )
+
+            self._dump(
+                html,
+                term,
+                page
+            )
 
             if total is not None:
-                self.total_results = total
+
+                self.total_results = (
+                    total
+                )
+
             if pages is not None:
+
                 total_pages = pages
 
-            log.info("Page %s (%s): %d product(s)", page, how, len(products))
+            log.info(
+                "Page %s (%s): %d product(s)",
+                page,
+                method,
+                len(products)
+            )
+
             if not products:
+
                 if page == 1:
+
                     log.warning(
-                        "No products found for %r. Re-run with --save-html debug/ "
-                        "and inspect the markup, or try --browser always.",
-                        term,
+                        "No products found."
                     )
+
                 break
 
-            new_on_page = 0
+            new_products = 0
+
             for product in products:
-                key = product.url or f"{product.name}|{product.price}"
+
+                key = (
+                    product.url
+                    or f"{product.name}|"
+                    f"{product.price}"
+                )
+
                 if key in seen:
                     continue
-                seen.add(key)
-                new_on_page += 1
+
+                seen.add(
+                    key
+                )
+
                 emitted += 1
+
+                new_products += 1
+
                 yield product
-                if self.max_items and emitted >= self.max_items:
-                    log.info("Reached --max-items limit (%d)", self.max_items)
+
+                if (
+                    self.max_items
+                    and emitted
+                    >= self.max_items
+                ):
+
+                    log.info(
+                        "Reached --max-items limit (%d)",
+                        self.max_items
+                    )
+
                     return
 
-            if new_on_page == 0:
-                log.info("Page %s repeated earlier results; stopping.", page)
-                break
-            if self.max_pages and page >= self.max_pages:
-                log.info("Reached --max-pages limit (%d)", self.max_pages)
-                break
-            if total_pages is not None and page >= total_pages:
-                break
-            if self.total_results is not None and emitted >= self.total_results:
+            if new_products == 0:
+
+                log.info(
+                    "Page repeated earlier results."
+                )
+
                 break
 
-            soup = BeautifulSoup(html, "html.parser")
-            next_page = find_next_page(soup, page)
+            if (
+                self.max_pages
+                and page
+                >= self.max_pages
+            ):
+
+                log.info(
+                    "Reached --max-pages limit (%d)",
+                    self.max_pages
+                )
+
+                break
+
+            if (
+                total_pages is not None
+                and page >= total_pages
+            ):
+
+                break
+
+            soup = BeautifulSoup(
+                html,
+                "html.parser"
+            )
+
+            next_page = find_next_page(
+                soup,
+                page
+            )
+
             if next_page is None:
-                if total_pages is None and len(products) >= self.per_page:
-                    next_page = page + 1  # pagination widget missing but page was full
+
+                if (
+                    total_pages is None
+                    and len(products)
+                    >= self.per_page
+                ):
+
+                    next_page = (
+                        page + 1
+                    )
+
                 else:
+
                     break
+
             page = next_page
+
             self._sleep()
 
 
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
 # Output
-# --------------------------------------------------------------------------- #
-def write_csv(products: list[Product], path: str) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    with open(path, "w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
+# ---------------------------------------------------------------------------
+
+def write_csv(
+    products: list[Product],
+    path: str
+):
+
+    os.makedirs(
+        os.path.dirname(
+            os.path.abspath(path)
+        ) or ".",
+        exist_ok=True
+    )
+
+    with open(
+        path,
+        "w",
+        newline="",
+        encoding="utf-8-sig"
+    ) as handle:
+
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=CSV_COLUMNS
+        )
+
         writer.writeheader()
+
         for product in products:
-            writer.writerow(product.as_dict())
+
+            writer.writerow(
+                product.as_dict()
+            )
 
 
-def write_json(products: list[Product], path: str, meta: dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    payload = {"meta": meta, "products": [p.as_dict() for p in products]}
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, ensure_ascii=False)
+def write_json(
+    products: list[Product],
+    path: str,
+    meta: dict[str, Any]
+):
+
+    os.makedirs(
+        os.path.dirname(
+            os.path.abspath(path)
+        ) or ".",
+        exist_ok=True
+    )
+
+    payload = {
+        "meta": meta,
+        "products": [
+            p.as_dict()
+            for p in products
+        ]
+    }
+
+    with open(
+        path,
+        "w",
+        encoding="utf-8"
+    ) as handle:
+
+        json.dump(
+            payload,
+            handle,
+            indent=2,
+            ensure_ascii=False
+        )
 
 
-def print_table(products: list[Product], limit: int = 20) -> None:
+# ---------------------------------------------------------------------------
+# Preview table
+# ---------------------------------------------------------------------------
+
+def print_table(
+    products: list[Product],
+    limit: int = 20
+):
+
     if not products:
         return
-    width = min(60, max((len(p.name) for p in products[:limit]), default=20))
-    print(f"\n{'#':>3}  {'PRODUCT'.ljust(width)}  {'PRICE':>10}  {'MRP':>10}  {'OFF':>6}")
-    print("-" * (width + 38))
-    for index, product in enumerate(products[:limit], start=1):
-        name = (product.name[: width - 1] + "…") if len(product.name) > width else product.name
-        price = f"₹{product.price:,.0f}" if product.price is not None else "-"
-        mrp = f"₹{product.old_price:,.0f}" if product.old_price is not None else "-"
-        off = f"{product.discount_percent:.0f}%" if product.discount_percent else "-"
-        print(f"{index:>3}  {name.ljust(width)}  {price:>10}  {mrp:>10}  {off:>6}")
-    if len(products) > limit:
-        print(f"... and {len(products) - limit} more")
 
+    shown = products[:limit]
 
-# --------------------------------------------------------------------------- #
-# CLI
-# --------------------------------------------------------------------------- #
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="mdcomputers_scraper",
-        description="Scrape product details from mdcomputers.in for a search term.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "examples:\n"
-            '  python mdcomputers_scraper.py "external harddrive"\n'
-            '  python mdcomputers_scraper.py "nvme ssd" --max-items 40 --out-dir data\n'
-            '  python mdcomputers_scraper.py "rtx 4070" --browser always -v\n'
-        ),
+    width = min(
+        60,
+        max(
+            [
+                len(p.name)
+                for p in shown
+            ],
+            default=20
+        )
     )
-    parser.add_argument("search", nargs="+", help="search term, e.g. external harddrive")
-    parser.add_argument("--out-dir", default="output", help="output directory (default: output)")
-    parser.add_argument("--basename", default=None, help="output file basename (default: slug of the search term)")
-    parser.add_argument("--format", choices=["csv", "json", "both"], default="both",
-                        help="what to write (default: both)")
-    parser.add_argument("--limit", type=int, default=100, dest="per_page",
-                        help="products requested per page (default: 100)")
-    parser.add_argument("--max-pages", type=int, default=None, help="stop after N pages")
-    parser.add_argument("--max-items", type=int, default=None, help="stop after N products")
-    parser.add_argument("--delay", type=float, default=1.0,
-                        help="seconds to wait between pages (default: 1.0) — please be polite")
-    parser.add_argument("--timeout", type=int, default=30, help="per-request timeout in seconds")
-    parser.add_argument("--retries", type=int, default=3, help="retry attempts per request")
-    parser.add_argument("--user-agent", default=DEFAULT_USER_AGENT, help="override the User-Agent")
-    parser.add_argument("--proxy", default=None, help="http(s) proxy URL")
-    parser.add_argument("--browser", choices=["auto", "never", "always"], default="auto",
-                        help="headless-browser fallback for JS-rendered results (default: auto)")
-    parser.add_argument("--save-html", metavar="DIR", default=None,
-                        help="dump each fetched page's HTML here (for debugging selectors)")
-    parser.add_argument("--no-table", action="store_true", help="do not print the preview table")
-    parser.add_argument("-q", "--quiet", action="store_true", help="only log warnings and errors")
-    parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+    print()
+
+    print(
+        f"{'#':>3}  "
+        f"{'PRODUCT'.ljust(width)}  "
+        f"{'PRICE':>10}  "
+        f"{'MRP':>10}  "
+        f"{'OFF':>6}"
+    )
+
+    print(
+        "-" * (
+            width + 38
+        )
+    )
+
+    for index, product in enumerate(
+        shown,
+        start=1
+    ):
+
+        name = product.name
+
+        if len(name) > width:
+
+            name = (
+                name[:width - 1]
+                + "…"
+            )
+
+        price = (
+            f"₹{product.price:,.0f}"
+            if product.price is not None
+            else "-"
+        )
+
+        mrp = (
+            f"₹{product.old_price:,.0f}"
+            if product.old_price is not None
+            else "-"
+        )
+
+        off = (
+            f"{product.discount_percent:.0f}%"
+            if product.discount_percent
+            is not None
+            else "-"
+        )
+
+        print(
+            f"{index:>3}  "
+            f"{name.ljust(width)}  "
+            f"{price:>10}  "
+            f"{mrp:>10}  "
+            f"{off:>6}"
+        )
+
+    if len(products) > limit:
+
+        print(
+            f"... and "
+            f"{len(products) - limit} more"
+        )
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_arg_parser():
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Scrape product details from "
+            "mdcomputers.in"
+        )
+    )
+
+    parser.add_argument(
+        "search",
+        nargs="+",
+        help="Search term"
+    )
+
+    parser.add_argument(
+        "--out-dir",
+        default="output",
+        help="Output directory"
+    )
+
+    parser.add_argument(
+        "--basename",
+        default=None,
+        help="Output filename"
+    )
+
+    parser.add_argument(
+        "--format",
+        choices=[
+            "csv",
+            "json",
+            "both"
+        ],
+        default="both"
+    )
+
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        dest="per_page",
+        help="Products per page"
+    )
+
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=None
+    )
+
+    parser.add_argument(
+        "--max-items",
+        type=int,
+        default=None
+    )
+
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=1.0
+    )
+
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=30
+    )
+
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=3
+    )
+
+    parser.add_argument(
+        "--user-agent",
+        default=DEFAULT_USER_AGENT
+    )
+
+    parser.add_argument(
+        "--proxy",
+        default=None
+    )
+
+    parser.add_argument(
+        "--browser",
+        choices=[
+            "auto",
+            "never",
+            "always"
+        ],
+        default="auto"
+    )
+
+    parser.add_argument(
+        "--save-html",
+        metavar="DIR",
+        default=None
+    )
+
+    parser.add_argument(
+        "--no-table",
+        action="store_true"
+    )
+
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true"
+    )
+
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true"
+    )
+
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=__version__
+    )
+
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
-    level = logging.DEBUG if args.verbose else logging.WARNING if args.quiet else logging.INFO
-    logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 
-    term = " ".join(args.search).strip()
+def main(
+    argv: list[str] | None = None
+) -> int:
+
+    args = build_arg_parser().parse_args(
+        argv
+    )
+
+    level = (
+        logging.DEBUG
+        if args.verbose
+        else logging.WARNING
+        if args.quiet
+        else logging.INFO
+    )
+
+    logging.basicConfig(
+        level=level,
+        format="%(levelname)s: %(message)s"
+    )
+
+    term = " ".join(
+        args.search
+    ).strip()
+
     if not term:
-        print("error: empty search term", file=sys.stderr)
+
+        print(
+            "Error: empty search term",
+            file=sys.stderr
+        )
+
         return 2
 
-    basename = args.basename or (re.sub(r"[^a-z0-9]+", "-", term.lower()).strip("-") or "search")
+    basename = (
+        args.basename
+        or re.sub(
+            r"[^a-z0-9]+",
+            "-",
+            term.lower()
+        ).strip("-")
+        or "search"
+    )
 
     fetcher = Fetcher(
         timeout=args.timeout,
         retries=args.retries,
         user_agent=args.user_agent,
         browser=args.browser,
-        proxy=args.proxy,
+        proxy=args.proxy
     )
+
     scraper = MDComputersScraper(
         fetcher,
         per_page=args.per_page,
         delay=args.delay,
         max_pages=args.max_pages,
         max_items=args.max_items,
-        save_html_dir=args.save_html,
+        save_html_dir=args.save_html
     )
 
     started = time.time()
-    products: list[Product] = []
+
+    products = []
+
     try:
-        for product in scraper.scrape(term):
-            products.append(product)
+
+        for product in scraper.scrape(
+            term
+        ):
+
+            products.append(
+                product
+            )
+
     except KeyboardInterrupt:
-        log.warning("Interrupted — writing what was collected so far.")
+
+        log.warning(
+            "Interrupted."
+        )
+
     except requests.RequestException as exc:
-        log.error("Network error: %s", exc)
+
+        log.error(
+            "Network error: %s",
+            exc
+        )
+
         if not products:
+
             return 1
+
     finally:
+
         fetcher.close()
 
     if not products:
-        log.error("No products scraped for %r.", term)
+
+        log.error(
+            "No products scraped."
+        )
+
         return 1
 
+    elapsed = round(
+        time.time()
+        - started,
+        2
+    )
+
     meta = {
+
         "search_term": term,
-        "source": search_url(term, limit=args.per_page),
-        "product_count": len(products),
-        "total_results_reported": scraper.total_results,
-        "scraped_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "scraper_version": __version__,
-        "elapsed_seconds": round(time.time() - started, 2),
+
+        "source": search_url(
+            term,
+            limit=args.per_page
+        ),
+
+        "product_count": len(
+            products
+        ),
+
+        "total_results_reported":
+            scraper.total_results,
+
+        "scraped_at":
+            datetime.now(
+                timezone.utc
+            ).isoformat(
+                timespec="seconds"
+            ),
+
+        "scraper_version":
+            __version__,
+
+        "elapsed_seconds":
+            elapsed
     }
 
-    written: list[str] = []
-    if args.format in ("csv", "both"):
-        path = os.path.join(args.out_dir, f"{basename}.csv")
-        write_csv(products, path)
-        written.append(path)
-    if args.format in ("json", "both"):
-        path = os.path.join(args.out_dir, f"{basename}.json")
-        write_json(products, path, meta)
-        written.append(path)
+    written = []
 
-    if not args.no_table and not args.quiet:
-        print_table(products)
+    if args.format in (
+        "csv",
+        "both"
+    ):
 
-    print(f"\nScraped {len(products)} product(s) for '{term}' in {meta['elapsed_seconds']}s")
+        path = os.path.join(
+            args.out_dir,
+            f"{basename}.csv"
+        )
+
+        write_csv(
+            products,
+            path
+        )
+
+        written.append(
+            path
+        )
+
+    if args.format in (
+        "json",
+        "both"
+    ):
+
+        path = os.path.join(
+            args.out_dir,
+            f"{basename}.json"
+        )
+
+        write_json(
+            products,
+            path,
+            meta
+        )
+
+        written.append(
+            path
+        )
+
+    if (
+        not args.no_table
+        and not args.quiet
+    ):
+
+        print_table(
+            products
+        )
+
+    print()
+
+    print(
+        f"Scraped {len(products)} "
+        f"product(s) for "
+        f"'{term}' in {elapsed}s"
+    )
+
     for path in written:
-        print(f"  -> {path}")
+
+        print(
+            f"  -> {path}"
+        )
+
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+
+    raise SystemExit(
+        main()
+    )
